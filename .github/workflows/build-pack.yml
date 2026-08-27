@@ -1,0 +1,131 @@
+name: Build and publish a pack
+
+# Pack building needs unrestricted network access: OpenStreetMap extracts from
+# Geofabrik and terrain tiles from the Copernicus S3 mirror. GitHub-hosted
+# runners have it; development sandboxes generally do not. Running it here also
+# means a pack can be rebuilt reproducibly by anyone with repository access,
+# rather than depending on one person's laptop.
+on:
+  workflow_dispatch:
+    inputs:
+      region:
+        description: 'Region id, matching a file in tools/packgen/regions (e.g. pl-tatry)'
+        required: true
+        type: string
+      version:
+        description: 'Content version for this pack — the data vintage, not the pack format version'
+        required: true
+        type: number
+      publish:
+        description: 'Upload a release and update index.json. Leave off for a dry run.'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  # Two runs publishing at once would race on index.json.
+  group: build-pack
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@v4
+
+      - name: Check out the generator
+        uses: actions/checkout@v4
+        with:
+          repository: V3RON/peaker
+          path: peaker
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install packgen
+        working-directory: peaker/tools/packgen
+        run: pip install -e .
+
+      # Source extracts and terrain tiles are large and change rarely. Without
+      # this every run re-downloads hundreds of megabytes.
+      - name: Restore source data cache
+        uses: actions/cache@v4
+        with:
+          path: cache
+          key: packgen-cache-${{ inputs.region }}-${{ hashFiles('peaker/tools/packgen/regions/*.toml') }}
+          restore-keys: |
+            packgen-cache-${{ inputs.region }}-
+            packgen-cache-
+
+      - name: Build the pack
+        id: build
+        run: |
+          set -euo pipefail
+          packgen build "peaker/tools/packgen/regions/${{ inputs.region }}.toml" \
+            --out out --cache cache \
+            --base-url "https://github.com/${{ github.repository }}/releases/download"
+          zip="out/${{ inputs.region }}-v${{ inputs.version }}.zip"
+          test -f "$zip" || { echo "::error::expected $zip, found: $(ls out)"; exit 1; }
+          echo "zip=$zip" >> "$GITHUB_OUTPUT"
+          echo "bytes=$(stat -c%s "$zip")" >> "$GITHUB_OUTPUT"
+
+      - name: Validate the pack
+        # Re-reads the built pack and checks it against the format, including
+        # per-tile checksums. A pack that fails here must never be published:
+        # the app deletes a pack whose checksum does not match and asks the
+        # user to download it again, so shipping a bad one costs them the
+        # whole download.
+        run: packgen validate "${{ steps.build.outputs.zip }}"
+
+      - name: Report size against the budget
+        run: |
+          bytes=${{ steps.build.outputs.bytes }}
+          budget=$((50 * 1024 * 1024))
+          printf 'Pack size: %s bytes (%.1f MiB), budget %s MiB\n' \
+            "$bytes" "$(echo "scale=1; $bytes/1048576" | bc)" "$((budget/1048576))"
+          if [ "$bytes" -gt "$budget" ]; then
+            echo "::warning::pack exceeds the ${budget} byte budget — see DECISIONS.md, pack size"
+          fi
+
+      - name: Upload as a workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.region }}-v${{ inputs.version }}
+          path: ${{ steps.build.outputs.zip }}
+          retention-days: 7
+
+      - name: Publish the release
+        if: ${{ inputs.publish }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${{ inputs.region }}-v${{ inputs.version }}"
+          # The tag convention is load-bearing: the app builds download URLs
+          # from it. See README.md.
+          gh release create "$tag" "${{ steps.build.outputs.zip }}" \
+            --title "$tag" \
+            --notes "Peak and terrain data pack. Published under ODbL 1.0; see LICENSE. Peak data (c) OpenStreetMap contributors."
+
+      - name: Regenerate and commit index.json
+        if: ${{ inputs.publish }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          packgen index out --base-url "https://github.com/${{ github.repository }}/releases/download"
+          cp out/index.json index.json
+          if git diff --quiet index.json; then
+            echo "index.json unchanged"
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email 'github-actions[bot]@users.noreply.github.com'
+          git add index.json
+          git commit -m "Publish ${{ inputs.region }} v${{ inputs.version }}"
+          git push
